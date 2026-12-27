@@ -1,0 +1,36 @@
+# Weekly vulnerability scan of the images deployed to test and production,
+# from gcp-infra's "Scheduled Trivy scan" template. delivery and promote keep
+# TRIVY_IMAGE_DIGESTS current (scripts/publish-digests.sh). HIGH or CRITICAL
+# findings fail the run and open or update one "[security] Trivy findings"
+# issue here; a clean run closes it.
+name: Scheduled Trivy scan
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "Newline-separated deployed OCI image digests to scan (incident or fixture check)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    # id-token lets the reusable workflow sign in as Timbot's read-only
+    # image-scan identity; its WIF provider admits only gcp-infra's trivy.yml
+    # run from this repository, so this job needs no GitHub environment.
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    # Pinned to a reviewed gcp-infra commit rather than @main.
+    uses: tfager/gcp-infra/.github/workflows/trivy.yml@f722d3b35c5e7514569c81340b35e9d10fd162a1
+    with:
+      images: ${{ inputs.images || vars.TRIVY_IMAGE_DIGESTS }}
+      # From the timbot/v1 manifest's image_scan; not secret.
+      workload_identity_provider: projects/100284610647/locations/global/workloadIdentityPools/github-actions/providers/timbot-image-scan
+      service_account: timbot-image-scan@gcp-infra-tfager.iam.gserviceaccount.com

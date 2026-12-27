@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "application": "timbot",
+  "source_commit": "5a27ed0c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+  "artifact_repository": "europe-north1-docker.pkg.dev/gcp-infra-tfager/timbot",
+  "components": {
+    "keep-mcp": {
+      "digest": "sha256:3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d",
+      "attestation": "sha256:4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c6e"
+    },
+    "timbot": {
+      "digest": "sha256:1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c6e8b0d1f3a",
+      "attestation": "sha256:2a4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c"
+    }
+  },
+  "binding_sha256": "bbd24d399dd203aff10054fb7eb707d155f9e62ad3730153b95f4172b8deaf74",
+  "workload_contract": 1,
+  "exceptions": [
+    "Application baseline, Finland-first placement: the notification Cloud Tasks queue stays in europe-west1.",
+    "Identity and secrets contract, identity boundaries: Keep MCP shares Timbot's Cloud Run runtime identity although their secret access differs.",
+    "Identity and secrets contract, storage and delivery: the third-party keep-mcp package reads GOOGLE_EMAIL and GOOGLE_MASTER_TOKEN only from its process environment, not from the mounted secret file.",
+    "Workload contract, API contracts: Timbot does not serve /docs or /openapi.yaml. Its API is specified in api/openapi.yaml and checked for drift by make verify-contract."
+  ],
+  "configuration": {
+    "generation": 1765000000000000,
+    "digest": "ab12"
+  },
+  "secret_versions": {
+    "keep": "1",
+    "runtime": "1"
+  },
+  "test": {
+    "revision": "timbot-test-timbot-00007-abc",
+    "configuration": {
+      "generation": 0,
+      "digest": ""
+    },
+    "secret_versions": null,
+    "run_id": 42,
+    "run_attempt": 1,
+    "run_url": "",
+    "result": "success"
+  },
+  "production_preview": {
+    "steps": [
+      "create urn:pulumi:prod::timbot-infra::gcp:cloudtasks/queueIamMember:QueueIamMember::q",
+      "update urn:pulumi:prod::timbot-infra::gcp:cloudrunv2/service:Service::service"
+    ],
+    "sha256": "a960247650b33a8688d0c92b394539190610ccbd3f584ad525fe751d91e19915"
+  }
+}

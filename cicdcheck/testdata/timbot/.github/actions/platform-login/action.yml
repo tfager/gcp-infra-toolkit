@@ -1,0 +1,92 @@
+name: Platform login
+description: >
+  Installs the toolchain, logs in to one Timbot environment through its WIF
+  deployment identity, checks that login against the platform manifest, and
+  logs Docker in to the manifest's artifact repository.
+
+inputs:
+  environment:
+    description: test or prod; must equal the job's GitHub environment
+    required: true
+  id-token-audience:
+    description: When set, also mint a Google ID token for this audience (output id-token)
+    required: false
+    default: ""
+  github-token:
+    description: Token that can read tfager/gcp-infra, used only to download the private Pulumi components module
+    required: true
+
+outputs:
+  id-token:
+    description: Google ID token for id-token-audience
+    value: ${{ steps.auth.outputs.id_token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select the environment's WIF login
+      id: wif
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+      run: |
+        # Bootstrap pointers only: the manifest that names them is readable
+        # only after login, so the next steps verify them against it.
+        case $ENVIRONMENT in
+        test)
+          echo "provider=projects/100284610647/locations/global/workloadIdentityPools/github-actions/providers/timbot-test" >>"$GITHUB_OUTPUT"
+          echo "account=timbot-test-deploy@common-test-514113.iam.gserviceaccount.com" >>"$GITHUB_OUTPUT" ;;
+        prod)
+          echo "provider=projects/100284610647/locations/global/workloadIdentityPools/github-actions/providers/timbot-prod" >>"$GITHUB_OUTPUT"
+          echo "account=timbot-prod-deploy@timbot-491609.iam.gserviceaccount.com" >>"$GITHUB_OUTPUT" ;;
+        *) echo "environment must be test or prod" >&2; exit 2 ;;
+        esac
+
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: infra/timbot-infra/go.mod
+        cache-dependency-path: |
+          go.sum
+          infra/timbot-infra/go.sum
+
+    - id: auth
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      with:
+        workload_identity_provider: ${{ steps.wif.outputs.provider }}
+        service_account: ${{ steps.wif.outputs.account }}
+        token_format: ${{ inputs.id-token-audience != '' && 'id_token' || '' }}
+        id_token_audience: ${{ inputs.id-token-audience }}
+        id_token_include_email: ${{ inputs.id-token-audience != '' }}
+
+    - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+    - name: Check the login against the platform manifest
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        PROVIDER: ${{ steps.wif.outputs.provider }}
+        ACCOUNT: ${{ steps.wif.outputs.account }}
+      run: |
+        manifest=$(gcloud storage cat gs://gcp-infra-tfager-platform-manifests-100284610647/timbot/v1/manifest.json)
+        jq -e --arg env "$ENVIRONMENT" --arg provider "$PROVIDER" --arg account "$ACCOUNT" '
+          [.environments[] | select(.name == $env)] | length == 1 and
+          .[0].workload_identity_provider == $provider and .[0].deployment_service_account == $account' \
+          <<<"$manifest" >/dev/null ||
+          { echo "the WIF login does not match the manifest's $ENVIRONMENT environment" >&2; exit 1; }
+        registry=$(jq -er '.artifact_repository | split("/")[0]' <<<"$manifest")
+        gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://$registry"
+
+    - uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
+      with:
+        pulumi-version: 3.279.0
+
+    - name: Download the private Pulumi components module
+      shell: bash
+      working-directory: infra/timbot-infra
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GOPRIVATE: github.com/tfager/*
+        GIT_CONFIG_COUNT: "1"
+        GIT_CONFIG_KEY_0: credential.https://github.com.helper
+        GIT_CONFIG_VALUE_0: "!gh auth git-credential"
+      run: go mod download

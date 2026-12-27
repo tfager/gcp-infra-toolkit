@@ -1,0 +1,5 @@
+{"steps": [
+  {"op": "same", "urn": "urn:pulumi:prod::timbot-infra::pulumi:providers:gcp::gcp"},
+  {"op": "update", "urn": "urn:pulumi:prod::timbot-infra::gcp:cloudrunv2/service:Service::service"},
+  {"op": "create", "urn": "urn:pulumi:prod::timbot-infra::gcp:cloudtasks/queueIamMember:QueueIamMember::q"}
+]}

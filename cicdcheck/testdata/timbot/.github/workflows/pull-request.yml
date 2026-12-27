@@ -1,0 +1,67 @@
+# Credential-free pull-request verification. It holds no cloud credentials,
+# secrets or deployment permissions; internal/cicd's tests enforce that.
+name: pull-request
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pull-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Format, lint, test, contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        run: |
+          make fmt
+          git diff --exit-code
+      - name: Lint
+        run: make lint
+      - name: Race tests
+        run: make test
+      - name: Contract, configuration and API validation
+        run: make verify-contract
+      - name: Resolved candidate binding
+        # Resolves the binding the way the candidate build does, with stand-in
+        # digests, and checks the result the way deployment does.
+        run: |
+          fake() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
+          mkdir -p bin/pull-request
+          go run ./cmd/platform-contract resolve -commit "$GITHUB_SHA" \
+            -repository europe-north1-docker.pkg.dev/pull-request/timbot \
+            -artifact "timbot=$(fake timbot),$(fake timbot-attestation)" \
+            -artifact "keep-mcp=$(fake keep-mcp),$(fake keep-mcp-attestation)" > bin/pull-request/platform.resolved.yaml
+          go run ./cmd/platform-contract verify -resolved -binding bin/pull-request/platform.resolved.yaml
+      - name: Keep MCP launcher tests
+        run: make keep-mcp-test
+
+  images:
+    name: Build and inspect images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Timbot image
+        run: make image-test
+      - name: Keep MCP image
+        run: make keep-mcp-image-test
+      - name: Mock Telegram image
+        run: docker build -f Dockerfile.telegram-mock -t telegram-mock:pull-request .

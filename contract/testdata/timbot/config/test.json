@@ -1,0 +1,20 @@
+{
+  "bot_name": "Timbot test",
+  "authorized_users": [1000001],
+  "log_level": "DEBUG",
+  "llm_model": "gemini-3.7-flash",
+  "llm_location": "global",
+  "gcp_project": "common-test-514113",
+  "gcp_region": "europe-north1",
+  "webhook_url": "https://timbot-test-timbot-438114588412.europe-north1.run.app/webhook",
+  "telegram_api_url": "https://timbot-test-telegram-mock-438114588412.europe-north1.run.app",
+  "keep_mcp_url": "http://localhost:3000/sse",
+  "notification_note_title": "Notifications",
+  "notification_queue_name": "timbot-notification-dispatch",
+  "notification_queue_location": "europe-west1",
+  "notification_dispatch_path": "/internal/notify/dispatch",
+  "notification_reconcile_path": "/internal/notify/reconcile",
+  "notification_enable_reconcile": false,
+  "notification_dispatcher": "timbot-test-dispatcher@common-test-514113.iam.gserviceaccount.com",
+  "notification_owner_chat_id": 1000001
+}

@@ -1,0 +1,117 @@
+# Timbot platform binding. The contract is defined in tfager/gcp-infra
+# docs/workload-contract.md; platform/platform-v2.schema.json is a pinned copy.
+#
+# Artifact digests, commits, SBOM and provenance below are all-zero
+# placeholders. CI writes a resolved candidate binding with the real values, and
+# `make verify-contract` rejects a resolved binding that still contains them.
+#
+# configuration.source uses the {environment} token, which verify-contract
+# expands for every environment declared below.
+schema: 2
+application: timbot
+platform_manifest: timbot/v1
+environments:
+  test:
+    gcp_project: common-test-514113
+    region: europe-north1
+    pulumi_projects:
+      - timbot-infra
+  prod:
+    gcp_project: timbot-491609
+    region: europe-north1
+    pulumi_projects:
+      - timbot-infra
+workloads:
+  - id: timbot
+    contract: 1
+    profile: http-service
+    capabilities: []
+    artifact:
+      kind: oci-image
+      digest: sha256:1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c6e8b0d1f3a
+      source_repository: tfager/timbot
+      source_commit: "5a27ed0c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+      media_type: application/vnd.oci.image.index.v1+json
+      sbom: oci://europe-north1-docker.pkg.dev/gcp-infra-tfager/timbot/timbot@sha256:2a4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c
+      provenance: oci://europe-north1-docker.pkg.dev/gcp-infra-tfager/timbot/timbot@sha256:2a4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c
+    resources:
+      cpu: "1"
+      memory: 512Mi
+      ephemeral_storage: 256Mi
+    configuration:
+      source: config/{environment}.json
+      schema: config/schema.json
+      secret_bundles:
+        - runtime
+      secret_keys:
+        - TELEGRAM_BOT_TOKEN
+        - WEBHOOK_SECRET
+        - TIMBOT_KNOWLEDGE_GITHUB_TOKEN
+    execution:
+      shutdown_grace: 10s
+      request_timeout: 300s
+      min_instances: 0
+      max_instances: 1
+      concurrency: 80
+    sidecars:
+      - id: keep-mcp
+        artifact:
+          kind: oci-image
+          digest: sha256:3b5d7f9a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d
+          source_repository: tfager/timbot
+          source_commit: "5a27ed0c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+          media_type: application/vnd.oci.image.index.v1+json
+          sbom: oci://europe-north1-docker.pkg.dev/gcp-infra-tfager/timbot/keep-mcp@sha256:4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c6e
+          provenance: oci://europe-north1-docker.pkg.dev/gcp-infra-tfager/timbot/keep-mcp@sha256:4c6e8b0d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c6e
+        resources:
+          cpu: 500m
+          memory: 256Mi
+          ephemeral_storage: 128Mi
+        # Timbot connects to Keep MCP at startup, so it starts first. Keep only
+        # backs the shopping list and notification-rule removal, so its loss
+        # degrades Timbot instead of failing readiness. It stops after Timbot so
+        # in-flight requests can still reach it while draining.
+        startup: before-parent
+        health_effect: degraded-only
+        shutdown_order: after-parent
+        ports:
+          - 3000
+        shared_volumes: []
+        config: false
+        secret_bundles:
+          - keep
+        secret_keys:
+          - GOOGLE_EMAIL
+          - GOOGLE_MASTER_TOKEN
+    # The API is specified in api/openapi.yaml without serving routes; see the
+    # API documentation exception below.
+    apis: []
+exceptions:
+  - constraint: >-
+      Workload contract, API contracts: Timbot does not serve /docs or /openapi.yaml. Its API is specified in api/openapi.yaml and checked for drift by make verify-contract.
+    consequence: >-
+      The service has public ingress for the Telegram webhook, so served documentation would expose the private notification routes. Readers use the repository copy instead.
+    owner: tfager
+    review_trigger: >-
+      Review by 2027-03-01, or when Timbot gains a separate private ingress or an API with external clients other than Telegram and Cloud Tasks.
+  - constraint: >-
+      Identity and secrets contract, storage and delivery: the third-party keep-mcp package reads GOOGLE_EMAIL and GOOGLE_MASTER_TOKEN only from its process environment, not from the mounted secret file.
+    consequence: >-
+      The platform mounts the Keep-only bundle as a read-only file at an exact version, and keep-mcp/launch.py parses it as data and copies the two keys into its own process environment before starting the server. The values are never in the container configuration, and Timbot's container never receives them.
+    owner: tfager
+    review_trigger: >-
+      Review by 2027-03-01, or remove when a Keep MCP image that reads the platform secret file is adopted.
+  - constraint: >-
+      Identity and secrets contract, identity boundaries: Keep MCP shares Timbot's Cloud Run runtime identity although their secret access differs.
+    consequence: >-
+      A Cloud Run revision has one identity, so either container can use its token to reach every secret granted to it. Controls: separate bundles, per-container delivery, individual secret grants, and digest-pinned scanned images.
+    owner: tfager
+    review_trigger: >-
+      Review by 2027-03-01, or remove when Keep MCP gets its own identity or both components need identical access.
+  - constraint: >-
+      Application baseline, Finland-first placement: the notification Cloud Tasks queue stays in europe-west1.
+    consequence: >-
+      Cloud Tasks has no europe-north1 location (verified with gcloud tasks locations list on 2026-12-03). Queue metadata and payloads, which contain notification text, are stored in Belgium; dispatch still targets the europe-north1 service.
+    owner: tfager
+    review_trigger: >-
+      Review by 2027-03-01, or relocate when Cloud Tasks supports europe-north1.

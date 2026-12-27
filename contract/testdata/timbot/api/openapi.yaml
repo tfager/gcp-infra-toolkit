@@ -1,0 +1,169 @@
+openapi: 3.1.0
+info:
+  title: Timbot HTTP API
+  version: 1.0.0
+  description: >-
+    Routes served by the Timbot workload. The service does not serve this
+    document; see the API documentation exception in platform.yaml.
+    `make verify-contract` fails when these paths differ from the routes the
+    configured environments register.
+servers:
+  - url: https://{service}
+    variables:
+      service:
+        default: timbot.example.invalid
+        description: Cloud Run service host for the environment.
+paths:
+  /webhook:
+    post:
+      operationId: receiveTelegramUpdate
+      summary: Receive a Telegram Bot API update.
+      description: >-
+        Telegram delivers updates here. Timbot processes the update before it
+        answers, so an update interrupted by termination is not acknowledged and
+        Telegram delivers it again. Every completed request is acknowledged with
+        200, including updates dropped because the secret token does not match
+        or the body is not an update, so the status does not reveal whether a
+        token was valid.
+      security:
+        - telegramSecretToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelegramUpdate'
+            examples:
+              textMessage:
+                value:
+                  update_id: 1
+                  message:
+                    message_id: 1
+                    date: 1764700000
+                    chat: { id: 1000001, type: private }
+                    from: { id: 1000001, is_bot: false, first_name: Test }
+                    text: hello
+      responses:
+        '200':
+          description: Update processed or dropped.
+  /internal/notify/dispatch:
+    post:
+      operationId: dispatchNotification
+      summary: Deliver one scheduled notification.
+      description: >-
+        Called by the notification Cloud Tasks queue. The service is publicly
+        invocable for Telegram, so Timbot itself requires a Google-signed OIDC
+        ID token whose audience is the service origin (from webhook_url) and
+        whose verified email is notification_dispatcher.
+      security:
+        - cloudTasksOidc: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DispatchPayload'
+            examples:
+              once:
+                value:
+                  notification_id: n-1
+                  type: ONCE
+                  message: Water the plants
+                  schedule: '2026-12-24T09:00'
+                  scheduled_for: '2026-12-24T09:00:00+02:00'
+      responses:
+        '200':
+          description: Notification sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '400':
+          $ref: '#/components/responses/PlainError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/PlainError'
+        '500':
+          $ref: '#/components/responses/PlainError'
+  /internal/notify/reconcile:
+    post:
+      operationId: reconcileNotifications
+      summary: Reconcile notification rules with queued tasks.
+      description: >-
+        Registered only when notification_enable_reconcile is true. Requires the
+        same authenticated internal caller as dispatch.
+      security:
+        - cloudTasksOidc: []
+      responses:
+        '200':
+          description: Reconciliation accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/PlainError'
+components:
+  securitySchemes:
+    telegramSecretToken:
+      type: apiKey
+      in: header
+      name: X-Telegram-Bot-Api-Secret-Token
+    cloudTasksOidc:
+      type: http
+      scheme: bearer
+      bearerFormat: Google OIDC ID token
+  responses:
+    Unauthorized:
+      description: Missing, invalid, expired, or wrong-audience OIDC token.
+    Forbidden:
+      description: A valid Google token for an identity other than the dispatcher.
+    PlainError:
+      description: Error with a short plain-text reason.
+      content:
+        text/plain:
+          schema:
+            type: string
+  schemas:
+    TelegramUpdate:
+      type: object
+      description: Defined by Telegram; see https://core.telegram.org/bots/api#update.
+      required: [update_id]
+      properties:
+        update_id:
+          type: integer
+      additionalProperties: true
+    DispatchPayload:
+      type: object
+      required: [notification_id, type, message, schedule, scheduled_for]
+      properties:
+        notification_id:
+          type: string
+          minLength: 1
+        type:
+          type: string
+          description: Compared case-insensitively after trimming spaces.
+          enum: [ONCE, RECUR]
+        message:
+          type: string
+          minLength: 1
+        schedule:
+          type: string
+          minLength: 1
+        scheduled_for:
+          type: string
+          format: date-time
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok

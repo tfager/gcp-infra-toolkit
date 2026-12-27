@@ -1,0 +1,198 @@
+# Production promotion, approved by owner dispatch (gcp-infra's
+# test-verification contract, "Owner dispatch approval"): the repository
+# owner dispatches it from main with the digest of one promotion evidence
+# record that a successful delivery run stored. It promotes only if every
+# input it reconstructs equals that record, then runs production smoke checks.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      evidence:
+        description: Digest of the approved promotion evidence record (sha256:...), from the delivery run's summary
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: timbot-delivery
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Check the approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Owner, main, one exact record, single writer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          EVIDENCE: ${{ inputs.evidence }}
+        run: |
+          [[ $ACTOR == "$OWNER" && $TRIGGERING_ACTOR == "$OWNER" ]] ||
+            { echo "only $OWNER may approve a promotion, not $TRIGGERING_ACTOR" >&2; exit 1; }
+          [[ $GITHUB_REF == refs/heads/main ]] ||
+            { echo "promotions run only from main, not $GITHUB_REF" >&2; exit 1; }
+          [[ $EVIDENCE =~ ^sha256:[0-9a-f]{64}$ ]] ||
+            { echo "evidence must be a sha256:<64 hex> digest" >&2; exit 1; }
+          # Owner dispatch is approval only while nobody else can write.
+          writers=$(gh api "repos/$GITHUB_REPOSITORY/collaborators?affiliation=all&permission=push" --jq '.[].login')
+          [[ $writers == "$OWNER" ]] ||
+            { echo "collaborators other than $OWNER can write: $writers; owner dispatch is not valid approval" >&2; exit 1; }
+
+  evidence:
+    name: Fetch the approved record
+    needs: authorize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      commit: ${{ steps.record.outputs.commit }}
+      revision: ${{ steps.record.outputs.revision }}
+      run-id: ${{ steps.record.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/platform-login
+        with:
+          environment: prod
+          github-token: ${{ secrets.PLATFORM_GITHUB_TOKEN }}
+      - name: Fetch and check the record
+        id: record
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+        run: |
+          scripts/platform-deploy.sh fetch-evidence "$EVIDENCE" evidence.json
+          jq -e '.schema == 1 and .test.result == "success"' evidence.json >/dev/null
+          echo "commit=$(jq -er .source_commit evidence.json)" >>"$GITHUB_OUTPUT"
+          echo "revision=$(jq -er .test.revision evidence.json)" >>"$GITHUB_OUTPUT"
+          echo "run-id=$(jq -er .test.run_id evidence.json)" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence
+          path: evidence.json
+          if-no-files-found: error
+
+  test-still-verified:
+    name: Check the test verification still holds
+    needs: evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: test
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The recorded delivery run succeeded for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.evidence.outputs.run-id }}
+          COMMIT: ${{ needs.evidence.outputs.commit }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg commit "$COMMIT" '
+            .path == ".github/workflows/delivery.yml" and .head_branch == "main" and
+            .head_sha == $commit and .status == "completed" and .conclusion == "success"' >/dev/null ||
+            { echo "delivery run $RUN_ID is not a successful main delivery of $COMMIT" >&2; exit 1; }
+      - uses: ./.github/actions/platform-login
+        with:
+          environment: test
+          github-token: ${{ secrets.PLATFORM_GITHUB_TOKEN }}
+      - name: Test still runs the verified revision
+        env:
+          REVISION: ${{ needs.evidence.outputs.revision }}
+        run: |
+          serving=$(scripts/platform-deploy.sh revision test)
+          [[ $serving == "$REVISION" ]] ||
+            { echo "test now serves $serving, not the verified $REVISION; the evidence is stale" >&2; exit 1; }
+
+  promote:
+    name: Promote to production
+    needs: [evidence, test-still-verified]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.evidence.outputs.commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/platform-login
+        with:
+          environment: prod
+          github-token: ${{ secrets.PLATFORM_GITHUB_TOKEN }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence
+          path: ${{ runner.temp }}
+      - name: Reconstruct the candidate without building
+        run: scripts/platform-deploy.sh adopt "$RUNNER_TEMP/evidence.json"
+      - name: Check every bound input against the approved record
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+        run: |
+          make publish-config ENV=prod
+          scripts/platform-deploy.sh preview prod --json >"$RUNNER_TEMP/preview.json"
+          go run ./cmd/platform-contract evidence check -record "$RUNNER_TEMP/evidence.json" -digest "$EVIDENCE" \
+            -candidate "bin/candidate/$(git rev-parse HEAD)" -preview "$RUNNER_TEMP/preview.json"
+      - name: Record the rollback target
+        id: before
+        run: echo "revision=$(scripts/platform-deploy.sh revision prod 2>/dev/null || true)" >>"$GITHUB_OUTPUT"
+      - name: Deploy the approved candidate
+        env:
+          CONFIRM: prod
+        run: scripts/platform-deploy.sh up prod
+      - name: Production smoke verification
+        id: smoke
+        run: make smoke ENV=prod
+      - name: Publish the deployed production digests for the Trivy scan
+        env:
+          GH_TOKEN: ${{ secrets.PLATFORM_GITHUB_TOKEN }}
+        run: scripts/publish-digests.sh prod
+      - name: Record the promotion
+        if: always() && steps.before.outcome == 'success'
+        env:
+          EVIDENCE: ${{ inputs.evidence }}
+          ROLLBACK_TARGET: ${{ steps.before.outputs.revision }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          after=$(scripts/platform-deploy.sh revision prod 2>/dev/null || true)
+          jq -n --arg evidence "$EVIDENCE" --arg approver "$GITHUB_TRIGGERING_ACTOR" --arg run "$RUN_URL" \
+            --arg before "$ROLLBACK_TARGET" --arg after "$after" --arg smoke "$SMOKE" '{
+              schema: 1, approved_evidence: $evidence, approval: {kind: "owner-dispatch", approver: $approver, run: $run},
+              rollback_target: $before, deployed_revision: $after, production_smoke: $smoke}' >promotion.json
+          bucket=$(jq -er '.environments[] | select(.name == "prod") | .configuration_bucket' \
+            "bin/candidate/$(git rev-parse HEAD)/manifest.json")
+          gcloud storage cp --if-generation-match=0 --content-type=application/json promotion.json \
+            "gs://$bucket/timbot/promotions/${EVIDENCE/:/-}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          {
+            echo "### Promotion"
+            echo
+            echo "Deployed \`$after\` from evidence \`$EVIDENCE\`; production smoke: $SMOKE."
+            if [[ -n $ROLLBACK_TARGET ]]; then
+              echo
+              echo "Roll back by routing traffic to the previous revision:"
+              echo '```sh'
+              echo "gcloud run services update-traffic timbot-prod-timbot --project timbot-491609 \\"
+              echo "  --region europe-north1 --to-revisions $ROLLBACK_TARGET=100"
+              echo '```'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
