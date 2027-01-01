@@ -36,6 +36,7 @@ const usage = `usage: platform <command> [flags]
   preview           pulumi preview of the candidate
   up                pulumi up of the candidate (prod also needs CONFIRM=prod)
   revision          print the revision serving all traffic
+  execute           run a deployed job and wait for it (prod also needs CONFIRM=prod)
   evidence          create, store, fetch or check a promotion evidence record
   plan-summary      summarize pulumi preview --json from standard input
   logs              read a workload's logs
@@ -152,6 +153,9 @@ func (a app) command(ctx context.Context, name string, args []string) error {
 	case "revision":
 		envFlag()
 		flags.StringVar(&workload, "workload", "", "workload (default: the only service)")
+	case "execute":
+		envFlag()
+		flags.StringVar(&workload, "workload", "", "job workload to run; arguments after -- go to the job")
 	case "evidence create", "evidence check":
 		flags.StringVar(&candidate, "candidate", "", "candidate directory")
 		flags.StringVar(&previewFile, "preview", "", "production pulumi preview --json output")
@@ -192,8 +196,8 @@ func (a app) command(ctx context.Context, name string, args []string) error {
 		}
 		return delivery.UsageError{Err: err}
 	}
-	if (name == "preview" || name == "up") && flags.NArg() > 0 {
-		// Arguments after the flags go to pulumi.
+	if (name == "preview" || name == "up" || name == "execute") && flags.NArg() > 0 {
+		// Arguments after the flags go to pulumi or to the job.
 	} else if flags.NArg() > 0 {
 		return delivery.Usagef("unexpected arguments %v", flags.Args())
 	}
@@ -275,6 +279,11 @@ func (a app) command(ctx context.Context, name string, args []string) error {
 			return err
 		}
 		return d.Revision(ctx, env, workload)
+	case "execute":
+		if err := require(flags, "env", "workload"); err != nil {
+			return err
+		}
+		return d.Execute(ctx, env, workload, flags.Args())
 	case "publish-digests":
 		if err := require(flags, "env"); err != nil {
 			return err
