@@ -55,6 +55,7 @@ type cloud struct {
 	pulumiEnv   []string
 	commands    []string
 	failList    bool
+	failExecute bool
 }
 
 func digestOf(id string) string {
@@ -127,8 +128,12 @@ func (c *cloud) Run(_ context.Context, command run.Command) error {
 		data, err := os.ReadFile(source)
 		c.objects[object] = data
 		return err
-	case strings.HasPrefix(line, "gcloud run services describe "):
-		write(`{"status": {"traffic": [{"revisionName": "%s-00007", "percent": 100}]}}`, args[3])
+	case strings.HasPrefix(line, "gcloud run jobs list "):
+		write(`[{"metadata": {"name": "timbot-test-migrations"}}]`)
+	case strings.HasPrefix(line, "gcloud run jobs execute "):
+		if c.failExecute {
+			return errors.New("execution failed")
+		}
 	case strings.HasPrefix(line, "gcloud run services list "):
 		write(`[{"metadata": {"name": "timbot-test-timbot"}, "status": {"latestReadyRevisionName": "rev-2",
 			"traffic": [{"latestRevision": true, "percent": 100}]}}]`)
@@ -406,7 +411,7 @@ func TestRevisionAndLogs(t *testing.T) {
 	t.Parallel()
 
 	c := newCloud(t)
-	if out := c.must(t, "revision", "-env", "test"); out != "timbot-test-timbot-00007\n" {
+	if out := c.must(t, "revision", "-env", "test"); out != "rev-2\n" {
 		t.Fatalf("revision = %q", out)
 	}
 	if out := c.must(t, "logs", "-env", "test", "-workload", "timbot", "-severity", "warning"); out != "entry\n" {
@@ -420,4 +425,119 @@ func TestRevisionAndLogs(t *testing.T) {
 	}
 	c.mustFail(t, 2, "-since", "logs", "-env", "test", "-workload", "timbot", "-since", "yesterday")
 	c.mustFail(t, 2, "-workload must be one of", "logs", "-env", "test", "-workload", "nope")
+}
+
+// withJob adds a job workload that shares the service's configuration, as
+// Invault's migrations job does.
+func withJob(t *testing.T, c *cloud) {
+	t.Helper()
+	path := filepath.Join(c.root, "platform.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := "sha256:" + strings.Repeat("0", 64)
+	job := `  - id: migrations
+    contract: 1
+    profile: job
+    capabilities: []
+    artifact:
+      kind: oci-image
+      digest: ` + zero + `
+      source_repository: tfager/timbot
+      source_commit: "` + strings.Repeat("0", 40) + `"
+      media_type: application/vnd.oci.image.manifest.v1+json
+      sbom: oci://migrations@` + zero + `
+      provenance: oci://migrations@` + zero + `
+    resources:
+      cpu: "1"
+      memory: 512Mi
+    configuration:
+      source: config/{environment}.json
+      schema: config/schema.json
+      secret_bundles: []
+      secret_keys: []
+    execution:
+      shutdown_grace: 10s
+    job:
+      timeout: 10m
+      retry:
+        mode: never
+        limit: 0
+        backoff: 10s
+      allow_overlap: false
+    sidecars: []
+    apis: []
+`
+	text := strings.Replace(string(raw), "\nexceptions:", "\n"+job+"exceptions:", 1)
+	if text == string(raw) {
+		t.Fatal("fixture platform.yaml has no exceptions section to insert before")
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPublishConfigPinsEachWorkload(t *testing.T) {
+	t.Parallel()
+
+	c := newCloud(t)
+	withJob(t, c)
+	jobArgs := append(slices.Clone(imageArgs), "-component", "migrations=Dockerfile:.")
+	c.must(t, "candidate", jobArgs...)
+	c.must(t, "publish-config", append([]string{"-env", "test"}, jobArgs...)...)
+	dir := filepath.Join(c.root, "bin", "candidate", timbotfixture.Commit)
+
+	var inputs map[string]any
+	if err := json.Unmarshal([]byte(timbotfixture.Read(t, dir, "inputs-test.json")), &inputs); err != nil {
+		t.Fatal(err)
+	}
+	generations, _ := inputs["config_generations"].(map[string]any)
+	if len(generations) != 2 || generations["timbot"] == nil || generations["migrations"] == nil {
+		t.Fatalf("config_generations = %v", inputs["config_generations"])
+	}
+	if _, single := inputs["config_generation"]; single {
+		t.Error("two workloads must not get a single config_generation")
+	}
+	digest, _ := inputs["config_digest"].(string)
+	for _, workload := range []string{"timbot", "migrations"} {
+		object := "gs://cfg-test/" + workload + "/sha256-" + digest + "/config.json"
+		if _, found := c.objects[object]; !found {
+			t.Errorf("no object %s; have %d objects", object, len(c.objects))
+		}
+	}
+}
+
+func TestPublishConfigKeepsTheSinglePinForOneWorkload(t *testing.T) {
+	t.Parallel()
+
+	c := newCloud(t)
+	dir := c.candidate(t)
+	c.must(t, "publish-config", append([]string{"-env", "test"}, imageArgs...)...)
+	var inputs map[string]any
+	if err := json.Unmarshal([]byte(timbotfixture.Read(t, dir, "inputs-test.json")), &inputs); err != nil {
+		t.Fatal(err)
+	}
+	generations, _ := inputs["config_generations"].(map[string]any)
+	if inputs["config_generation"] != 1765000000000001.0 || generations["timbot"] != 1765000000000001.0 {
+		t.Fatalf("inputs = %v", inputs)
+	}
+}
+
+func TestExecute(t *testing.T) {
+	t.Parallel()
+
+	c := newCloud(t)
+	withJob(t, c)
+	c.must(t, "execute", "-env", "test", "-workload", "migrations", "--", "-known-state")
+	last := c.commands[len(c.commands)-1]
+	want := "gcloud run jobs execute timbot-test-migrations --project=common-test-514113 --region=europe-north1 --wait --args=-known-state"
+	if last != want {
+		t.Fatalf("command = %q\nwant      %q", last, want)
+	}
+	c.mustFail(t, 2, "job workloads [migrations]", "execute", "-env", "test", "-workload", "timbot")
+	c.mustFail(t, 2, "is not a flag", "execute", "-env", "test", "-workload", "migrations", "--", "a,b")
+	c.mustFail(t, 1, "CONFIRM=prod", "execute", "-env", "prod", "-workload", "migrations")
+	c.failExecute = true
+	c.mustFail(t, 1, "execution failed", "execute", "-env", "test", "-workload", "migrations")
 }

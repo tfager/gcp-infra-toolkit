@@ -5,13 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,35 +84,26 @@ func (d *Delivery) PublishConfig(ctx context.Context, env string) error {
 	if err != nil {
 		return err
 	}
-	object := fmt.Sprintf("gs://%s/%s/sha256-%s/config.json", placement.ConfigurationBucket, binding.Application, digest)
-
-	// Digest-addressed objects are write-once: an existing one already holds
-	// these bytes, and the precondition refuses to overwrite it.
-	if _, err := d.output(ctx, "gcloud", "storage", "objects", "describe", object); err != nil {
-		if err := d.stream(ctx, "gcloud", "storage", "cp", "--if-generation-match=0",
-			"--content-type=application/json", dir+"/"+configFile, object); err != nil {
+	// The contract addresses each workload's copy of the document as
+	// <workload>/sha256-<digest>/config.json, so workloads sharing one
+	// document each get their own object and generation.
+	generations := map[string]int64{}
+	for _, workload := range binding.Workloads {
+		object := fmt.Sprintf("gs://%s/%s/sha256-%s/config.json", placement.ConfigurationBucket, workload.ID, digest)
+		generation, err := d.publishObject(ctx, object, dir+"/"+configFile, canonical, source)
+		if err != nil {
 			return err
 		}
-	}
-	stored, err := d.output(ctx, "gcloud", "storage", "cat", object)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(stored, canonical) {
-		return fmt.Errorf("%s does not hold the canonical %s", object, source)
-	}
-	raw, err := d.output(ctx, "gcloud", "storage", "objects", "describe", object, "--format=value(generation)")
-	if err != nil {
-		return err
-	}
-	generation, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil {
-		return fmt.Errorf("generation of %s: %w", object, err)
+		generations[workload.ID] = generation
 	}
 
 	inputs := map[string]any{
 		"platform_file": "platform.resolved.yaml", "manifest_file": "manifest.json", "config_file": configFile,
-		"config_generation": generation, "config_digest": digest,
+		"config_generations": generations, "config_digest": digest,
+	}
+	// A single workload's inputs keep the one-pin form existing stacks read.
+	if len(binding.Workloads) == 1 {
+		inputs["config_generation"] = generations[binding.Workloads[0].ID]
 	}
 	// Test-only images reach the test stack as <id>_digest.
 	if env == "test" {
@@ -145,7 +136,8 @@ func (d *Delivery) PublishConfig(ctx context.Context, env string) error {
 	if err := os.Symlink(filepath.Join("..", "candidate", commit), link); err != nil {
 		return err
 	}
-	d.logf("published %s (generation %d); bin/deploy/%s is candidate %s", object, generation, env, commit)
+	d.logf("published gs://%s/<workload>/sha256-%s/config.json (generations %v); bin/deploy/%s is candidate %s",
+		placement.ConfigurationBucket, digest, generations, env, commit)
 	return nil
 }
 
@@ -221,6 +213,35 @@ func (d *Delivery) pulumi(ctx context.Context, environment []string, stdout io.W
 		return fmt.Errorf("pulumi %s: %w", strings.Join(args, " "), err)
 	}
 	return nil
+}
+
+// publishObject uploads canonical to the digest-addressed object unless it
+// exists, checks the stored bytes and returns the object's generation.
+func (d *Delivery) publishObject(ctx context.Context, object, file string, canonical []byte, source string) (int64, error) {
+	// Digest-addressed objects are write-once: an existing one already holds
+	// these bytes, and the precondition refuses to overwrite it.
+	if _, err := d.output(ctx, "gcloud", "storage", "objects", "describe", object); err != nil {
+		if err := d.stream(ctx, "gcloud", "storage", "cp", "--if-generation-match=0",
+			"--content-type=application/json", file, object); err != nil {
+			return 0, err
+		}
+	}
+	stored, err := d.output(ctx, "gcloud", "storage", "cat", object)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(stored, canonical) {
+		return 0, fmt.Errorf("%s does not hold the canonical %s", object, source)
+	}
+	raw, err := d.output(ctx, "gcloud", "storage", "objects", "describe", object, "--format=value(generation)")
+	if err != nil {
+		return 0, err
+	}
+	generation, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("generation of %s: %w", object, err)
+	}
+	return generation, nil
 }
 
 // Stack creates or selects env's stack on the platform backend, and returns
@@ -323,32 +344,77 @@ func (d *Delivery) Revision(ctx context.Context, env, workload string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := d.output(ctx, "gcloud", "run", "services", "describe",
-		binding.Application+"-"+env+"-"+workload, "--project", placement.GCPProject,
-		"--region", placement.Region, "--format=json")
+	service, err := d.discover(ctx, "services", placement, binding.Application, workload)
 	if err != nil {
 		return err
-	}
-	var service struct {
-		Status struct {
-			Traffic []struct {
-				RevisionName string `json:"revisionName"`
-				Percent      int    `json:"percent"`
-			} `json:"traffic"`
-		} `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &service); err != nil {
-		return fmt.Errorf("parsing the service: %w", err)
 	}
 	var serving []string
 	for _, target := range service.Status.Traffic {
 		if target.Percent == 100 {
-			serving = append(serving, target.RevisionName)
+			name := target.RevisionName
+			if target.LatestRevision && name == "" {
+				name = service.Status.LatestReadyRevisionName
+			}
+			serving = append(serving, name)
 		}
 	}
-	if len(serving) != 1 {
+	if len(serving) != 1 || serving[0] == "" {
 		return errors.New("traffic is not on exactly one revision")
 	}
 	fmt.Fprintln(d.Stdout, serving[0])
+	return nil
+}
+
+// jobArgPattern admits only flag-shaped job arguments, which gcloud passes
+// through its comma-separated --args.
+var jobArgPattern = regexp.MustCompile(`^-{1,2}[a-z][a-z0-9-]*$`)
+
+// Execute runs env's deployed job for workload and waits for the execution to
+// finish. A prod execution also needs CONFIRM=prod.
+func (d *Delivery) Execute(ctx context.Context, env, workload string, args []string) error {
+	if err := d.requireEnv(env); err != nil {
+		return err
+	}
+	binding, err := d.Binding()
+	if err != nil {
+		return err
+	}
+	var jobs []string
+	for _, candidate := range binding.Workloads {
+		if candidate.Profile == "job" {
+			jobs = append(jobs, candidate.ID)
+		}
+	}
+	if !slices.Contains(jobs, workload) {
+		return Usagef("-workload must name one of the job workloads %v", jobs)
+	}
+	for _, arg := range args {
+		if !jobArgPattern.MatchString(arg) {
+			return Usagef("job argument %q is not a flag such as -known-state", arg)
+		}
+	}
+	if env == "prod" && d.getenv("CONFIRM") != "prod" {
+		return errors.New("a prod execution requires CONFIRM=prod")
+	}
+	manifest, _, err := d.manifest(ctx)
+	if err != nil {
+		return err
+	}
+	placement, err := manifest.environment(env)
+	if err != nil {
+		return err
+	}
+	job, err := d.discover(ctx, "jobs", placement, binding.Application, workload)
+	if err != nil {
+		return err
+	}
+	command := []string{"run", "jobs", "execute", job.Metadata.Name,
+		"--project=" + placement.GCPProject, "--region=" + placement.Region, "--wait"}
+	if len(args) > 0 {
+		command = append(command, "--args="+strings.Join(args, ","))
+	}
+	if err := d.stream(ctx, "gcloud", command...); err != nil {
+		return fmt.Errorf("job %s: %w", job.Metadata.Name, err)
+	}
 	return nil
 }
